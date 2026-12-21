@@ -2,7 +2,11 @@
 #
 # raidxpert2-install — Build and install a patched AMD RAIDXpert2 DKMS package.
 # Detects RPM (Fedora/RHEL) or DEB (Debian/Ubuntu) and produces the right package.
-# Usage: ./raidxpert2-install [--blob=v1|v2]
+# Usage: ./raidxpert2-install [--blob=v1|v2] [--build-only] [--target=/dev/XXX|/path]
+#   --build-only  crea il pacchetto senza installarlo
+#   --target=...  installa il driver in un sistema gia' installato (da live CD)
+#
+# Verificato in compilazione su Ubuntu 26.04 (kernel 7.0.0-48-generic).
 #
 set -euo pipefail
 
@@ -10,7 +14,7 @@ set -euo pipefail
 DKMS_NAME="rcraid"
 DKMS_VER="9.3.3"
 PKG_NAME="rcraid-nvme"
-PKG_VERSION="1"
+PKG_VERSION="2"
 PKG_RELEASE="1"
 UPSTREAM_RPM_NAME="raidxpert2-9.3.3_00302-1.x86_64.rpm"
 
@@ -20,10 +24,16 @@ UPSTREAM_RPM_NAME="raidxpert2-9.3.3_00302-1.x86_64.rpm"
 # toolchain, full Spectre/CET hardening). Override with --blob=v1 or
 # RCBLOB_VERSION=v1.
 BLOB_VERSION="${RCBLOB_VERSION:-v2}"
+ORIG_ARGS=("$@")
+BUILD_ONLY=0
+TARGET=""
 for arg in "$@"; do
     case "$arg" in
         --blob=v1|--blob=v2) BLOB_VERSION="${arg#--blob=}" ;;
         --blob=*) echo "ERROR: --blob must be v1 or v2" >&2; exit 1 ;;
+        --build-only) BUILD_ONLY=1 ;;
+        --target=*) TARGET="${arg#--target=}" ;;
+        *) echo "ERROR: unknown option $arg" >&2; exit 1 ;;
     esac
 done
 case "$BLOB_VERSION" in
@@ -47,17 +57,23 @@ echo "Detected: $DISTRO-based distribution"
 # ── Escalate to root ─────────────────────────────────────────────
 if [ "$EUID" -ne 0 ]; then
     echo "Re-running with sudo..."
-    exec sudo "$0" "$@"
+    exec sudo "$0" "${ORIG_ARGS[@]}" "--blob=$BLOB_VERSION"
 fi
 
 # ── Resolve paths ────────────────────────────────────────────────
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 UPSTREAM_RPM="$SCRIPT_DIR/$UPSTREAM_RPM_NAME"
-if [ ! -f "$UPSTREAM_RPM" ]; then
-    echo "$UPSTREAM_RPM_NAME not found — downloading..."
-    curl -fL -o "$UPSTREAM_RPM" \
-        "https://github.com/DesktopECHO/rcraid-nvme/raw/refs/heads/main/$UPSTREAM_RPM_NAME"
-    [ -f "$UPSTREAM_RPM" ] || { echo "ERROR: download failed"; exit 1; }
+
+# Sessione live? (casper = Ubuntu, rd.live.image = Fedora)
+LIVE=0
+grep -qE '/casper/|boot=casper|boot=live|rd\.live\.image' /proc/cmdline && LIVE=1
+
+if command -v mokutil >/dev/null 2>&1 && mokutil --sb-state 2>/dev/null | grep -qi 'enabled'; then
+    if (( LIVE )); then
+        echo "ERROR: Secure Boot attivo: il live CD rifiuta il modulo. Disattivalo nel BIOS." >&2
+        exit 1
+    fi
+    echo "WARNING: Secure Boot attivo: registra la chiave MOK di DKMS (o disattivalo)."
 fi
 
 KVER="$(uname -r)"
@@ -72,9 +88,10 @@ echo "Checking build dependencies..."
 if [ "$DISTRO" = "deb" ]; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
+    # NIENTE initramfs-tools: su 26.04 rimpiazzerebbe dracut
     apt-get install -y -qq --no-install-recommends \
-        build-essential dwarves fakeroot dpkg-dev rpm2cpio cpio \
-        dkms kmod python3 initramfs-tools "linux-headers-$KVER"
+        build-essential dwarves dpkg-dev rpm2cpio cpio curl ca-certificates \
+        dkms kmod python3 zstd "linux-headers-$KVER"
 else
     NEED=()
     command -v rpmbuild  >/dev/null || NEED+=(rpm-build)
@@ -87,6 +104,12 @@ fi
 # ════════════════════════════════════════════════════════════════════
 # 2.  Extract upstream RPM
 # ════════════════════════════════════════════════════════════════════
+if [ ! -f "$UPSTREAM_RPM" ]; then
+    echo "$UPSTREAM_RPM_NAME not found — downloading..."
+    curl -fL -o "$UPSTREAM_RPM.part" \
+        "https://github.com/DesktopECHO/rcraid-nvme/raw/refs/heads/main/$UPSTREAM_RPM_NAME"
+    mv "$UPSTREAM_RPM.part" "$UPSTREAM_RPM"
+fi
 echo "Extracting upstream RPM..."
 ROOT="$WORK/root"
 mkdir -p "$ROOT"
@@ -272,7 +295,7 @@ sed -i 's/EXTRA_CFLAGS/ccflags-y/g' "$SRC/Makefile"
 
 # mk_certs: fix typo + add Fedora/Debian sign-file paths
 sed -i 's/-outform DEV/-outform DER/g' "$SDK/mk_certs"
-sed -i 's|if \[ -f "/usr/src/linux-headers-\$KVERS/scripts/sign-file" \]; then|if [ -f "/usr/src/linux-headers-$KVERS/scripts/sign-file" ]; then\n\t\tSIGN_TOOL=/usr/src/linux-headers/$KVERS/scripts/sign-file\n\t    elif [ -f "/usr/src/kernels/$KVERS/scripts/sign-file" ]; then|g' "$SDK/mk_certs"
+sed -i 's|if \[ -f "/usr/src/linux-headers-\$KVERS/scripts/sign-file" \]; then|if [ -f "/usr/src/linux-headers-$KVERS/scripts/sign-file" ]; then\n\t\tSIGN_TOOL=/usr/src/linux-headers-$KVERS/scripts/sign-file\n\t    elif [ -f "/usr/src/kernels/$KVERS/scripts/sign-file" ]; then|g' "$SDK/mk_certs"
 
 # rc_thunk_stubs.S — fallback Spectre mitigation thunks compiled in only
 # when the kernel lacks CONFIG_RETPOLINE/CONFIG_RETHUNK (pre_build.sh adds
@@ -452,81 +475,62 @@ set -e
 ACTION="${1:?Usage: rcraid-dkms.sh install|remove}"
 DKMS_NAME="rcraid"
 DKMS_VER="9.3.3"
-KVER="$(uname -r)"
-
-# Detect initramfs tool
-if command -v dracut >/dev/null 2>&1; then
-    regen_initramfs() { dracut --force "/boot/initramfs-${KVER}.img" "$KVER" 2>&1 || true; }
-elif command -v update-initramfs >/dev/null 2>&1; then
-    regen_initramfs() { update-initramfs -u -k "$KVER" 2>&1 || true; }
-else
-    regen_initramfs() { echo "  WARNING: no initramfs tool found"; }
-fi
-
-# Detect header directory
-find_headers() {
-    for d in "/usr/src/linux-headers-$KVER" "/usr/src/kernels/$KVER" "/lib/modules/$KVER/build"; do
-        [ -d "$d" ] && return 0
+# Tutti i kernel con header installati: in chroot "uname -r" e' quello del live CD
+kernels() {
+    for d in /lib/modules/*; do
+        [ -e "$d/build/Makefile" ] && basename "$d"
     done
-    return 1
+}
+
+# Nome dell'initrd: Debian/Ubuntu usano initrd.img-X anche con dracut
+regen_initramfs() {
+    local k="$1"
+    if command -v dracut >/dev/null 2>&1; then
+        if [ -f /etc/debian_version ]; then
+            dracut --force "/boot/initrd.img-$k" "$k"
+        else
+            dracut --force "/boot/initramfs-$k.img" "$k"
+        fi
+    elif command -v update-initramfs >/dev/null 2>&1; then
+        update-initramfs -u -k "$k"
+    else
+        echo "ERROR: no initramfs tool found" >&2; return 1
+    fi
 }
 
 case "$ACTION" in
 install)
-    echo "rcraid: configuring DKMS module for kernel $KVER ..."
-
-    if ! find_headers; then
-        echo "  WARNING: kernel headers for $KVER not found."
-        echo "  Install them, then run:  dkms install $DKMS_NAME/$DKMS_VER -k $KVER"
-    fi
-
-    # Clear stale DKMS state
-    if dkms status "$DKMS_NAME/$DKMS_VER" 2>/dev/null | grep -q "$DKMS_NAME"; then
-        dkms remove "$DKMS_NAME/$DKMS_VER" --all 2>/dev/null || true
-    fi
-
-    echo "  dkms add $DKMS_NAME/$DKMS_VER"
-    dkms add "$DKMS_NAME/$DKMS_VER" 2>&1
-
-    echo "  dkms build $DKMS_NAME/$DKMS_VER -k $KVER"
-    if ! dkms build "$DKMS_NAME/$DKMS_VER" -k "$KVER" 2>&1; then
-        echo "ERROR: DKMS build failed — see /var/lib/dkms/$DKMS_NAME/$DKMS_VER/build/make.log"
+    if [ -z "$(kernels)" ]; then
+        echo "ERROR: no kernel headers found (install linux-headers-generic)" >&2
         exit 1
     fi
-
-    echo "  dkms install $DKMS_NAME/$DKMS_VER -k $KVER"
-    if ! dkms install "$DKMS_NAME/$DKMS_VER" -k "$KVER" 2>&1; then
-        MOD="/var/lib/dkms/$DKMS_NAME/$DKMS_VER/build/src/rcraid.ko"
-        if [ -f "$MOD" ]; then
-            echo "  WARNING: dkms install failed — copying module manually"
-            mkdir -p "/lib/modules/$KVER/kernel/drivers/scsi"
-            cp "$MOD" "/lib/modules/$KVER/kernel/drivers/scsi/"
-            depmod -a "$KVER" 2>/dev/null || true
-        else
-            echo "ERROR: module not found after build"
+    if dkms status "$DKMS_NAME/$DKMS_VER" 2>/dev/null | grep -q "$DKMS_NAME"; then
+        dkms remove "$DKMS_NAME/$DKMS_VER" --all || true
+    fi
+    dkms add "$DKMS_NAME/$DKMS_VER"
+    for k in $(kernels); do
+        echo "rcraid: building for $k ..."
+        if ! dkms install "$DKMS_NAME/$DKMS_VER" -k "$k" --force; then
+            echo "ERROR: build failed, see /var/lib/dkms/$DKMS_NAME/$DKMS_VER/build/make.log" >&2
             exit 1
         fi
+        regen_initramfs "$k"
+    done
+    # Carica subito il modulo solo fuori da chroot
+    if ! systemd-detect-virt -r -q 2>/dev/null; then
+        modprobe rcraid || echo "  WARNING: modprobe rcraid failed (see dmesg)"
     fi
-
-    echo "  Loading rcraid..."
-    modprobe rcraid 2>/dev/null || true
-    if lsmod | grep -q '^rcraid '; then
-        echo "  rcraid loaded"
-    else
-        echo "  rcraid installed — will load on next boot"
-    fi
-
-    echo "  Regenerating initramfs..."
-    regen_initramfs
     echo "rcraid: done"
     ;;
 
 remove)
     echo "rcraid: removing DKMS module..."
-    lsmod | grep -q '^rcraid ' && modprobe -r rcraid 2>/dev/null || true
+    # il modulo non viene scaricato: potrebbe essere in uso dal filesystem root
     dkms remove "$DKMS_NAME/$DKMS_VER" --all 2>/dev/null || true
     echo "  Regenerating initramfs..."
-    regen_initramfs
+    for k in $(ls /lib/modules); do
+        [ -f "/boot/vmlinuz-$k" ] && regen_initramfs "$k" || true
+    done
     echo "rcraid: removed"
     ;;
 
@@ -541,11 +545,13 @@ chmod +x "$SDK/rcraid-dkms.sh"
 # ════════════════════════════════════════════════════════════════════
 # 7.  Initramfs configuration (distro-specific)
 # ════════════════════════════════════════════════════════════════════
-if [ "$DISTRO" = "rpm" ]; then
-    mkdir -p "$ROOT/etc/dracut.conf.d"
+mkdir -p "$ROOT/etc/dracut.conf.d"
     cat > "$ROOT/etc/dracut.conf.d/90-rcraid.conf" << 'EOF'
 add_drivers+=" rcraid "
+force_drivers+=" rcraid "
 EOF
+
+if [ "$DISTRO" = "rpm" ]; then
 
     mkdir -p "$ROOT/usr/lib/dracut/modules.d/90rcraid"
     cat > "$ROOT/usr/lib/dracut/modules.d/90rcraid/module-setup.sh" << 'EOF'
@@ -572,8 +578,8 @@ EOF
     mkdir -p "$ROOT/etc/modules-load.d"
     echo "rcraid" > "$ROOT/etc/modules-load.d/rcraid.conf"
 
-    # Remove Fedora-specific dracut files from the upstream RPM
-    rm -rf "$ROOT/etc/dracut.conf.d" "$ROOT/usr/lib/dracut"
+    # Il modulo dracut dell'upstream non serve: basta la conf qui sopra
+    rm -rf "$ROOT/usr/lib/dracut"
 fi
 
 # ════════════════════════════════════════════════════════════════════
@@ -668,14 +674,14 @@ Section: admin
 Priority: optional
 Architecture: amd64
 Installed-Size: ${INSTALLED_SIZE}
-Depends: dkms, kmod, initramfs-tools, libfuse2 | libfuse3-3
-Recommends: linux-headers-amd64 | linux-headers-generic
+Depends: dkms, kmod, zstd, dracut | initramfs-tools
+Recommends: linux-headers-generic
 Maintainer: Zero <zero@441.surf>
 Description: AMD RAIDXpert2 driver patched for modern kernels (DKMS)
  Installs the rcraid 9.3.3 driver source under /usr/src so DKMS can
  automatically build and install the kernel module for each installed
- kernel.  Includes initramfs-tools hook so the driver is available
- during early boot for AMD RAID arrays.
+ kernel.  Includes dracut and initramfs-tools config so the driver is
+ available during early boot for AMD RAID arrays.
 EOF
 
     cat > "$PKG/DEBIAN/postinst" << 'EOF'
@@ -702,125 +708,143 @@ fi
 EOF
 
     chmod 755 "$PKG/DEBIAN"/{postinst,prerm,postrm}
-    fakeroot dpkg-deb --build "$PKG" "$SCRIPT_DIR/${PKG_NAME}-${PKG_VERSION}_amd64.deb"
+    dpkg-deb --root-owner-group --build "$PKG" "$SCRIPT_DIR/${PKG_NAME}-${PKG_VERSION}_amd64.deb"
     PKG_FILE="$SCRIPT_DIR/${PKG_NAME}-${PKG_VERSION}_amd64.deb"
 fi
 
 # ════════════════════════════════════════════════════════════════════
-# 10.  Install the package
+# 9.  Install the package
 # ════════════════════════════════════════════════════════════════════
 [ -f "$PKG_FILE" ] || { echo "ERROR: package build failed"; exit 1; }
+echo "Package: $PKG_FILE ($(du -h "$PKG_FILE" | cut -f1))"
+(( BUILD_ONLY )) && exit 0
 
-echo ""
-echo "========================================="
-echo "  Package: $PKG_FILE"
-echo "  Size:    $(du -h "$PKG_FILE" | cut -f1)"
-echo "========================================="
-echo ""
+install_local() {
+    if [ "$DISTRO" = "rpm" ]; then
+        dnf install -y "$PKG_FILE"
+    else
+        apt-get install -y --reinstall --allow-downgrades "$PKG_FILE"
+    fi
+}
 
-if [ "$DISTRO" = "rpm" ]; then
-    dnf install -y --exclude='kernel-devel' "$PKG_FILE"
-else
-    apt-get install -y "$PKG_FILE"
+check_binding() {
+    local d found=0
+    for d in /sys/bus/pci/devices/*; do
+        [ "$(cat "$d/vendor")" = 0x1022 ] && [ "$(cat "$d/device")" = 0xb000 ] || continue
+        found=1
+        if [ -e "$d/driver" ]; then
+            echo "  ${d##*/}: driver $(basename "$(readlink -f "$d/driver")")"
+        else
+            echo "  ${d##*/}: nessun driver"
+        fi
+    done
+    (( found )) || echo "  Nessun dispositivo NVMe 1022:b000 (controlla la modalita' RAID nel BIOS)"
+    lsblk -o NAME,SIZE,TYPE,MODEL
+}
+
+# ════════════════════════════════════════════════════════════════════
+# 10.  Sistema installato (chroot)
+# ════════════════════════════════════════════════════════════════════
+CHROOT_MNT=""
+cleanup_target() {
+    [ -n "$CHROOT_MNT" ] && umount -R "$CHROOT_MNT" 2>/dev/null || true
+    rm -rf "$WORK"
+}
+
+install_target() {
+    local t="$1" fs base
+    if [[ "$t" == /dev/* && ! -b "$t" ]]; then
+        echo "ERROR: la partizione $t non esiste. Partizioni disponibili:" >&2
+        lsblk -f >&2
+        return 1
+    fi
+    trap cleanup_target EXIT
+    if [ -b "$t" ]; then
+        mkdir -p /mnt/rcraid-target
+        mount "$t" /mnt/rcraid-target
+        t=/mnt/rcraid-target
+        CHROOT_MNT="$t"
+    fi
+    t="${t%/}"
+    [ -n "$t" ] && [ -f "$t/etc/os-release" ] && [ -d "$t/usr/lib" ] ||
+        { echo "ERROR: '$1' non contiene un sistema Linux" >&2; lsblk -f >&2; return 1; }
+
+    for fs in proc sys dev run; do
+        if ! mountpoint -q "$t/$fs"; then
+            mount --rbind "/$fs" "$t/$fs"
+            mount --make-rslave "$t/$fs"
+        fi
+    done
+    # /boot e /boot/efi secondo l'fstab del sistema installato
+    for fs in /boot /boot/efi; do
+        if grep -qE "^[^#[:space:]]+[[:space:]]+$fs[[:space:]]" "$t/etc/fstab" &&
+           ! mountpoint -q "$t$fs"; then
+            chroot "$t" mount "$fs"
+        fi
+    done
+
+    base="$(basename "$PKG_FILE")"
+    cp "$PKG_FILE" "$t/var/tmp/$base"
+    if [ "$DISTRO" = "rpm" ]; then
+        chroot "$t" /bin/bash -ec '
+            for k in $(ls /lib/modules); do dnf install -y "kernel-devel-$k"; done
+            dnf install -y "/var/tmp/'"$base"'"'
+    else
+        chroot "$t" /bin/bash -ec '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq
+            for k in $(ls /lib/modules); do
+                [ -f "/boot/vmlinuz-$k" ] && apt-get install -y "linux-headers-$k"
+            done
+            apt-get install -y --reinstall "/var/tmp/'"$base"'"
+            for k in $(ls /lib/modules); do
+                [ -f "/boot/vmlinuz-$k" ] || continue
+                if command -v lsinitrd >/dev/null; then
+                    lsinitrd "/boot/initrd.img-$k"
+                else
+                    lsinitramfs "/boot/initrd.img-$k"
+                fi | grep "rcraid\.ko" >/dev/null ||
+                    { echo "ERROR: rcraid assente dall initrd di $k"; exit 1; }
+            done'
+    fi
+    rm -f "$t/var/tmp/$base"
+    echo "Driver installato nel sistema di destinazione."
+}
+
+if [ -n "$TARGET" ]; then
+    install_target "$TARGET"
+    exit 0
 fi
 
-# ════════════════════════════════════════════════════════════════════
-# 11.  Live-CD installer flow (wait → chroot → install → reboot)
-# ════════════════════════════════════════════════════════════════════
-# Detect the installer's target mount pattern
-if [ "$DISTRO" = "rpm" ]; then
-    TARGET_PATTERN=" /mnt/sysroot "
-else
-    TARGET_PATTERN=" /tmp/calamares-root-........ "
+install_local
+echo ""
+check_binding
+
+if (( ! LIVE )); then
+    echo "Fatto. Riavvia per completare."
+    exit 0
 fi
 
 cat << 'MSG'
 
-====================================================
-  Proceed with installing Linux to the RAID array.
-  Return to this console when the install is done.
-
-  If you are NOT installing a new copy of Linux,
-  you may close this console and reboot now.
-  The rcraid module will load at startup.
-====================================================
-
-MSG
-
-echo "Waiting for target root filesystem..."
-while ! grep -qE "$TARGET_PATTERN" /proc/mounts 2>/dev/null; do
-    sleep 10
-done
-
-read -r MOUNTED_DEV MOUNTED_AT <<< \
-    "$(grep -E "$TARGET_PATTERN" /proc/mounts | awk '{print $1, $2}' | head -1)"
-echo "Target root: $MOUNTED_AT ($MOUNTED_DEV)"
-sleep 10
-
-cp "$PKG_FILE" "$MOUNTED_AT/"
-echo "Package copied to $MOUNTED_AT/$(basename "$PKG_FILE")"
-
-# Detect EFI partition
-EFI_DEV=""
-if [ -d "$MOUNTED_AT/boot/efi" ]; then
-    EFI_DEV="$(blkid -t TYPE=vfat -o device | grep -v loop | head -1 || true)"
-fi
-
-cat << 'MSG'
-
-============================================
-  Wait for Linux installation to complete
-  but DO NOT REBOOT when it finishes.
-
-  When done, press [Enter] here and the
-  rcraid driver will be installed into
-  the new system on your RAID volume.
-============================================
+==================================================================
+  1. Installa Linux sul volume RAID (partizionamento manuale o
+     "cancella disco" sul volume RAID, NON sui singoli dischi).
+  2. A fine installazione NON riavviare.
+  3. Torna qui e premi [Invio].
+==================================================================
 MSG
 read -r
 
-# Re-mount if the installer unmounted (Calamares does this)
-if [ "$DISTRO" = "deb" ] && ! mountpoint -q "$MOUNTED_AT" 2>/dev/null; then
-    mount "$MOUNTED_DEV" "$MOUNTED_AT"
-fi
-
-# Bind-mount virtual filesystems for chroot
-for fs in proc sys dev dev/pts; do
-    mkdir -p "$MOUNTED_AT/$fs"
+# Ubuntu (subiquity) monta la destinazione in /target, Fedora in /mnt/sysroot
+TARGET=""
+for d in /target /mnt/sysroot; do
+    [ -f "$d/etc/os-release" ] && { TARGET="$d"; break; }
 done
-mount -t proc  proc     "$MOUNTED_AT/proc"
-mount -t sysfs sys      "$MOUNTED_AT/sys"
-mount --bind   /dev     "$MOUNTED_AT/dev"
-mount --bind   /dev/pts "$MOUNTED_AT/dev/pts"
-if [ -n "$EFI_DEV" ] && ! mountpoint -q "$MOUNTED_AT/boot/efi" 2>/dev/null; then
-    mkdir -p "$MOUNTED_AT/boot/efi"
-    mount "$EFI_DEV" "$MOUNTED_AT/boot/efi"
+if [ -z "$TARGET" ]; then
+    lsblk -f
+    read -rp "Partizione root del nuovo sistema (es. /dev/sda2): " TARGET
 fi
-
-# Install the package inside the chroot
-PKG_BASENAME="$(basename "$PKG_FILE")"
-if [ "$DISTRO" = "rpm" ]; then
-    chroot "$MOUNTED_AT" /bin/bash -c "
-        dnf install -y fuse-libs kernel-devel-\$(uname -r)
-        dnf install -y --exclude='kernel-devel' /$PKG_BASENAME
-    "
-else
-    chroot "$MOUNTED_AT" /bin/bash -c "
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get update -qq
-        apt-get install -y -qq --no-install-recommends dkms dwarves libfuse2 linux-headers-\$(uname -r)
-        dpkg -i -G --force-confnew /$PKG_BASENAME
-    "
-fi
-
-cat << 'MSG'
-
-============================================
-  All steps complete.
-  You must reboot for changes to take effect.
-
-  Press [Enter] to reboot.
-============================================
-MSG
-read -r
+install_target "$TARGET"
+read -rp "Premi [Invio] per riavviare (Ctrl+C per annullare)..."
 reboot
